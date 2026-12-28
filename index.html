@@ -1,0 +1,1448 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>РаскройЛистПро — онлайн-калькулятор раскроя листов: ЛДСП, Фанера, OSB, Металл, ГКЛ</title>
+  <meta name="description" content="Быстрый расчёт размещения деталей на листе с учётом пропила, текстуры и экономии делового остатка. Готовый комплект файлов: PDF формата А4 для печати и цветной PNG-схемы." />
+  <meta property="og:title" content="РаскройЛистПро — онлайн-калькулятор раскроя листов" />
+  <meta property="og:description" content="Точный расчёт размещения деталей на листе онлайн. Комплект файлов PDF А4 и PNG с маркировкой каждой детали." />
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+window.CUT_ENGINES = (function () {
+  const LDSP_CONFIG = { id: 'ldsp', standardSize: { w: 2800, h: 2070, label: '(2 800*2 070)' }, defaultKerf: 4, hasTextureOption: true };
+  const PLYWOOD_CONFIG = { id: 'plywood', standardSize: { w: 1525, h: 1525, label: '(1 525*1 525)' }, defaultKerf: 4, hasTextureOption: true };
+  const OSB_CONFIG = { id: 'osb', standardSize: { w: 2500, h: 1250, label: '(2 500*1 250)' }, defaultKerf: 4, hasTextureOption: false };
+  const METAL_CONFIG = { id: 'metal', standardSize: { w: 2500, h: 1250, label: '(2 500*1 250)' }, defaultKerf: 1, hasTextureOption: false };
+  const GKL_CONFIG = { id: 'gkl', standardSize: { w: 2500, h: 1200, label: '(2 500*1 200)' }, defaultKerf: 0, hasTextureOption: false };
+
+  function expandPieces(items) {
+    const base = [];
+    items.forEach(function (item) {
+      for (let i = 0; i < item.qty; i++) {
+        base.push({ partNum: item.partNum, w: item.w, h: item.h, color: item.color });
+      }
+    });
+    return base;
+  }
+
+  function calcBoundingArea(placed) {
+    let maxX = 0;
+    let maxY = 0;
+    for (let i = 0; i < placed.length; i++) {
+      const p = placed[i];
+      if (p.x + p.w > maxX) maxX = p.x + p.w;
+      if (p.y + p.h > maxY) maxY = p.y + p.h;
+    }
+    return maxX * maxY;
+  }
+
+  function packGuillotineStandard(sheetW, sheetH, kerf, items, allowRotate) {
+    const sheets = [];
+    let remaining = expandPieces(items);
+
+    while (remaining.length > 0) {
+      const orientations = [{ w: sheetW, h: sheetH, rotatedSheet: false }];
+      if (allowRotate && sheetW !== sheetH) {
+        orientations.push({ w: sheetH, h: sheetW, rotatedSheet: true });
+      }
+
+      const sortVariants = [
+        remaining.slice().sort(function (a, b) { return (b.w * b.h) - (a.w * a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h); }),
+        remaining.slice().sort(function (a, b) { return Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h); }),
+        remaining.slice().sort(function (a, b) { return Math.min(b.w, b.h) - Math.min(a.w, a.h) || (b.w * b.h) - (a.w * a.h); }),
+        remaining.slice().sort(function (a, b) { return (b.w + b.h) - (a.w + a.h) || (b.w * b.h) - (a.w * a.h); })
+      ];
+
+      const fitRules = ['BSSF', 'BLSF', 'BAF', 'TOP_LEFT'];
+      const splitRules = ['SLAS', 'LLAS', 'MINAS', 'MAXAS'];
+      let bestRun = null;
+
+      for (let oi = 0; oi < orientations.length; oi++) {
+        const ori = orientations[oi];
+        for (let si = 0; si < sortVariants.length; si++) {
+          const list = sortVariants[si];
+          for (let fi = 0; fi < fitRules.length; fi++) {
+            for (let ri = 0; ri < splitRules.length; ri++) {
+              const res = runSingleGuillotinePass(ori.w, ori.h, kerf, list, allowRotate, fitRules[fi], splitRules[ri]);
+              res.sheetW = ori.w;
+              res.sheetH = ori.h;
+              res.rotatedSheet = ori.rotatedSheet;
+              res.boundArea = calcBoundingArea(res.placed);
+
+              const isBetter = !bestRun ||
+                res.usedArea > bestRun.usedArea ||
+                (res.usedArea === bestRun.usedArea && res.placed.length > bestRun.placed.length) ||
+                (res.usedArea === bestRun.usedArea && res.placed.length === bestRun.placed.length && res.boundArea < bestRun.boundArea);
+
+              if (isBetter) {
+                bestRun = res;
+              }
+            }
+          }
+        }
+      }
+
+      sheets.push(bestRun);
+      remaining = bestRun.unplaced;
+    }
+
+    return sheets;
+  }
+
+  function runSingleGuillotinePass(W, H, kerf, pieces, allowRotate, fitRule, splitRule) {
+    const placed = [];
+    const unplaced = [];
+    let usedArea = 0;
+    const freeRects = [{ x: 0, y: 0, w: W, h: H }];
+
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      let bestIdx = -1;
+      let bestOri = null;
+      let bestScore = Infinity;
+
+      const candidateOris = [{ w: p.w, h: p.h }];
+      if (allowRotate && p.w !== p.h) {
+        candidateOris.push({ w: p.h, h: p.w });
+      }
+
+      for (let i = 0; i < freeRects.length; i++) {
+        const r = freeRects[i];
+        for (let ci = 0; ci < candidateOris.length; ci++) {
+          const o = candidateOris[ci];
+          if (o.w <= r.w && o.h <= r.h) {
+            const lw = r.w - o.w;
+            const lh = r.h - o.h;
+            let score;
+            if (fitRule === 'BSSF') {
+              score = Math.min(lw, lh) * 100000 + Math.max(lw, lh);
+            } else if (fitRule === 'BLSF') {
+              score = Math.max(lw, lh) * 100000 + Math.min(lw, lh);
+            } else if (fitRule === 'BAF') {
+              score = (r.w * r.h) - (o.w * o.h);
+            } else {
+              score = (r.y * 10000 + r.x * 100) + Math.min(lw, lh);
+            }
+            if (score < bestScore) {
+              bestScore = score;
+              bestIdx = i;
+              bestOri = o;
+            }
+          }
+        }
+      }
+
+      if (bestIdx === -1) {
+        unplaced.push(p);
+        continue;
+      }
+
+      const rect = freeRects[bestIdx];
+      placed.push({ x: rect.x, y: rect.y, w: bestOri.w, h: bestOri.h, color: p.color, partNum: p.partNum });
+      usedArea += bestOri.w * bestOri.h;
+      freeRects.splice(bestIdx, 1);
+
+      const remW = rect.w - bestOri.w - kerf;
+      const remH = rect.h - bestOri.h - kerf;
+      let splitHorizontal;
+      if (splitRule === 'SLAS') {
+        splitHorizontal = remW <= remH;
+      } else if (splitRule === 'LLAS') {
+        splitHorizontal = remW > remH;
+      } else if (splitRule === 'MINAS') {
+        splitHorizontal = (bestOri.w * remH) <= (remW * bestOri.h);
+      } else {
+        splitHorizontal = (bestOri.w * remH) > (remW * bestOri.h);
+      }
+
+      if (splitHorizontal) {
+        if (remW > 0) freeRects.push({ x: rect.x + bestOri.w + kerf, y: rect.y, w: remW, h: bestOri.h });
+        if (remH > 0) freeRects.push({ x: rect.x, y: rect.y + bestOri.h + kerf, w: rect.w, h: remH });
+      } else {
+        if (remH > 0) freeRects.push({ x: rect.x, y: rect.y + bestOri.h + kerf, w: bestOri.w, h: remH });
+        if (remW > 0) freeRects.push({ x: rect.x + bestOri.w + kerf, y: rect.y, w: remW, h: rect.h });
+      }
+    }
+
+    return { placed: placed, unplaced: unplaced, usedArea: usedArea };
+  }
+
+  function packEconomyTopLeft(sheetW, sheetH, kerf, items, allowRotate) {
+    const sheets = [];
+    let remaining = expandPieces(items);
+
+    while (remaining.length > 0) {
+      const orientations = [{ w: sheetW, h: sheetH, rotatedSheet: false }];
+      if (allowRotate && sheetW !== sheetH) {
+        orientations.push({ w: sheetH, h: sheetW, rotatedSheet: true });
+      }
+
+      const sortVariants = [
+        remaining.slice().sort(function (a, b) { return (b.w * b.h) - (a.w * a.h) || Math.max(b.w, b.h) - Math.max(a.w, a.h); }),
+        remaining.slice().sort(function (a, b) { return Math.max(b.w, b.h) - Math.max(a.w, a.h) || (b.w * b.h) - (a.w * a.h); }),
+        remaining.slice().sort(function (a, b) { return Math.min(b.w, b.h) - Math.min(a.w, a.h) || (b.w * b.h) - (a.w * a.h); })
+      ];
+
+      let bestRun = null;
+      const modes = ['BSSF', 'BLSF', 'BAF', 'TOP_LEFT'];
+
+      for (let oi = 0; oi < orientations.length; oi++) {
+        const ori = orientations[oi];
+        for (let si = 0; si < sortVariants.length; si++) {
+          const list = sortVariants[si];
+          for (let mi = 0; mi < modes.length; mi++) {
+            const res = singleSheetMaxRects(ori.w, ori.h, kerf, list, allowRotate, modes[mi]);
+            res.sheetW = ori.w;
+            res.sheetH = ori.h;
+            res.rotatedSheet = ori.rotatedSheet;
+            res.boundArea = calcBoundingArea(res.placed);
+
+            const isBetter = !bestRun ||
+              res.usedArea > bestRun.usedArea ||
+              (res.usedArea === bestRun.usedArea && res.placed.length > bestRun.placed.length) ||
+              (res.usedArea === bestRun.usedArea && res.placed.length === bestRun.placed.length && res.boundArea < bestRun.boundArea);
+
+            if (isBetter) {
+              bestRun = res;
+            }
+          }
+        }
+      }
+      sheets.push(bestRun);
+      remaining = bestRun.unplaced;
+    }
+    return sheets;
+  }
+
+  function singleSheetMaxRects(W, H, kerf, pieces, allowRotate, mode) {
+    const placed = [];
+    const unplaced = [];
+    let usedArea = 0;
+    let freeRects = [{ x: 0, y: 0, w: W, h: H }];
+
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      let bestRect = null;
+      let bestOri = null;
+      let bestScore = Infinity;
+
+      const candidateOris = [{ w: p.w, h: p.h }];
+      if (allowRotate && p.w !== p.h) {
+        candidateOris.push({ w: p.h, h: p.w });
+      }
+
+      for (let ri = 0; ri < freeRects.length; ri++) {
+        const r = freeRects[ri];
+        for (let ci = 0; ci < candidateOris.length; ci++) {
+          const o = candidateOris[ci];
+          if (o.w <= r.w && o.h <= r.h) {
+            const lw = r.w - o.w;
+            const lh = r.h - o.h;
+            let score;
+            if (mode === 'BSSF') {
+              score = Math.min(lw, lh) * 100000 + Math.max(lw, lh);
+            } else if (mode === 'BLSF') {
+              score = Math.max(lw, lh) * 100000 + Math.min(lw, lh);
+            } else if (mode === 'BAF') {
+              score = (r.w * r.h) - (o.w * o.h);
+            } else {
+              score = (r.y * 10000 + r.x * 100) + Math.min(lw, lh);
+            }
+            if (score < bestScore) {
+              bestScore = score;
+              bestRect = r;
+              bestOri = o;
+            }
+          }
+        }
+      }
+
+      if (!bestRect) {
+        unplaced.push(p);
+        continue;
+      }
+
+const newNode = { x: bestRect.x, y: bestRect.y, w: bestOri.w, h: bestOri.h, color: p.color, partNum: p.partNum };
+placed.push(newNode);
+usedArea += bestOri.w * bestOri.h;
+const cutBox = { x: newNode.x, y: newNode.y, w: newNode.w + kerf, h: newNode.h + kerf };
+const nextFree = [];
+for (let ri = 0; ri < freeRects.length; ri++) {
+const r = freeRects[ri];
+if (cutBox.x >= r.x + r.w || cutBox.x + cutBox.w <= r.x || cutBox.y >= r.y + r.h || cutBox.y + cutBox.h <= r.y) {
+nextFree.push(r);
+continue;
+}
+if (cutBox.x > r.x) nextFree.push({ x: r.x, y: r.y, w: cutBox.x - r.x, h: r.h });
+if (cutBox.x + cutBox.w < r.x + r.w) nextFree.push({ x: cutBox.x + cutBox.w, y: r.y, w: (r.x + r.w) - (cutBox.x + cutBox.w), h: r.h });
+if (cutBox.y > r.y) nextFree.push({ x: r.x, y: r.y, w: r.w, h: cutBox.y - r.y });
+if (cutBox.y + cutBox.h < r.y + r.h) nextFree.push({ x: r.x, y: cutBox.y + cutBox.h, w: r.w, h: (r.y + r.h) - (cutBox.y + cutBox.h) });
+}
+freeRects = nextFree.filter(function (a, i) {
+return !nextFree.some(function (b, j) {
+return i !== j && a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
+});
+});
+}
+return { placed: placed, unplaced: unplaced, usedArea: usedArea };
+}
+function runLdspBlock(params) {
+const isStd = params.sizeMode === 'standard';
+const W = isStd ? LDSP_CONFIG.standardSize.w : params.customW;
+const H = isStd ? LDSP_CONFIG.standardSize.h : params.customH;
+const rot = !params.hasTexture;
+return { guillotine: packGuillotineStandard(W, H, params.kerf, params.items, rot), economy: packEconomyTopLeft(W, H, params.kerf, params.items, rot) };
+}
+function runPlywoodBlock(params) {
+const isStd = params.sizeMode === 'standard';
+const W = isStd ? PLYWOOD_CONFIG.standardSize.w : params.customW;
+const H = isStd ? PLYWOOD_CONFIG.standardSize.h : params.customH;
+const rot = !params.hasTexture;
+return { guillotine: packGuillotineStandard(W, H, params.kerf, params.items, rot), economy: packEconomyTopLeft(W, H, params.kerf, params.items, rot) };
+}
+function runOsbBlock(params) {
+const isStd = params.sizeMode === 'standard';
+const W = isStd ? OSB_CONFIG.standardSize.w : params.customW;
+const H = isStd ? OSB_CONFIG.standardSize.h : params.customH;
+return { guillotine: packGuillotineStandard(W, H, params.kerf, params.items, true), economy: packEconomyTopLeft(W, H, params.kerf, params.items, true) };
+}
+function runMetalBlock(params) {
+const isStd = params.sizeMode === 'standard';
+const W = isStd ? METAL_CONFIG.standardSize.w : params.customW;
+const H = isStd ? METAL_CONFIG.standardSize.h : params.customH;
+return { singleMode: packEconomyTopLeft(W, H, params.kerf, params.items, true) };
+}
+function runGklBlock(params) {
+const isStd = params.sizeMode === 'standard';
+const W = isStd ? GKL_CONFIG.standardSize.w : params.customW;
+const H = isStd ? GKL_CONFIG.standardSize.h : params.customH;
+return { guillotine: packGuillotineStandard(W, H, params.kerf, params.items, true), economy: packEconomyTopLeft(W, H, params.kerf, params.items, true) };
+}
+return {
+ldsp: { cfg: LDSP_CONFIG, run: runLdspBlock },
+plywood: { cfg: PLYWOOD_CONFIG, run: runPlywoodBlock },
+osb: { cfg: OSB_CONFIG, run: runOsbBlock },
+metal: { cfg: METAL_CONFIG, run: runMetalBlock },
+gkl: { cfg: GKL_CONFIG, run: runGklBlock }
+};
+})();
+(function () {
+  function detectUserLang() {
+    const langs = navigator.languages && navigator.languages.length
+      ? navigator.languages
+      : new Array(navigator.language || navigator.userLanguage || 'en');
+    return langs.some(function (l) { return l && l.toLowerCase().startsWith('ru'); }) ? 'ru' : 'en';
+  }
+
+  const LANG = detectUserLang();
+  const I18N = {
+    ru: {
+      title: 'Калькулятор раскроя листовых материалов',
+      material: 'Материал листа',
+      mats: { ldsp: 'ЛДСП', plywood: 'Фанера', osb: 'OSB', metal: 'Металл', gkl: 'ГКЛ' },
+      stdTitle: 'Стандартный размер листа',
+      customTitle: 'Нестандартный размер листа',
+      customPrefix: 'Введите свой размер',
+      customHint: 'пример: 2000*1500',
+      btnConfirm: 'Подтвердить',
+      btnEdit: 'Изменить',
+      textureLabel: 'Учитывать структуру материала (не вращать детали)',
+      kerfLabel: 'Толщина пропила в мм (пример: 4)',
+      partLabel: function (n) { return 'Размер детали ' + n + ' (пример: 600*400)'; },
+      qtyLabel: 'Кол-во',
+      btnCalc: 'Рассчитать раскрой листов',
+      tabGuillotine: 'Гильотинный рез',
+      tabEconomy: 'Экономим деловой остаток',
+      sheetsCount: function (n) { return 'Листов: ' + n + ' шт.'; },
+      confirmNoTexture: 'Вы уверены, что хотите рассчитать БЕЗ учета структуры материала? (Детали могут поворачиваться на 90°)',
+      confirmWithTexture: 'Вы уверены, что хотите рассчитать С УЧЕТОМ структуры материала? (Поворот деталей на 90° запрещен)',
+      btnYes: 'Да',
+      btnCancel: 'Отмена',
+      errCustom: 'Введите и подтвердите нестандартный размер листа (пример: 2000*1500)',
+      errEmptySize: function (n) { return 'Вы не заполнили поле размер в детали ' + n; },
+      errEmptyQty: function (n) { return 'Вы не заполнили поле количество в детали ' + n; },
+      errBadSize: function (n) { return 'Указан неверный размер в детали ' + n; },
+      errTextureFit: function (n, w, h) { return 'Деталь ' + n + ' (' + w + '*' + h + ') не помещается на лист без поворота (отключите учет структуры)'; },
+      errBadQty: function (n) { return 'Укажите корректное количество в детали ' + n; },
+      errNoParts: 'Добавьте хотя бы одну деталь для расчета',
+      sumSheets: 'Листов',
+      sumParts: 'Деталей',
+      sumKpd: 'КПД',
+      pcs: 'шт.',
+      sheetTitle: function (i, total) { return 'Лист ' + i + ' из ' + total; },
+      dirLen: 'в длину',
+      dirWid: 'в ширину',
+      fillPct: 'заполнение'
+    },
+    en: {
+      title: 'Sheet Material Cutting Calculator',
+      material: 'Sheet Material',
+      mats: { ldsp: 'Chipboard', plywood: 'Plywood', osb: 'OSB', metal: 'Metal', gkl: 'Drywall' },
+      stdTitle: 'Standard Sheet Size',
+      customTitle: 'Custom Sheet Size',
+      customPrefix: 'Enter custom size',
+      customHint: 'example: 2000*1500',
+      btnConfirm: 'Confirm',
+      btnEdit: 'Edit',
+      textureLabel: 'Keep grain direction (do not rotate parts)',
+      kerfLabel: 'Saw kerf width in mm (example: 4)',
+      partLabel: function (n) { return 'Part ' + n + ' size (example: 600*400)'; },
+      qtyLabel: 'Qty',
+      btnCalc: 'Calculate Cutting Layout',
+      tabGuillotine: 'Guillotine Cut',
+      tabEconomy: 'Save Offcut / Economy',
+      sheetsCount: function (n) { return 'Sheets: ' + n + ' pcs'; },
+      confirmNoTexture: 'Are you sure you want to calculate WITHOUT grain direction? (Parts may rotate 90°)',
+      confirmWithTexture: 'Are you sure you want to calculate WITH grain direction? (90° rotation disabled)',
+      btnYes: 'Yes',
+      btnCancel: 'Cancel',
+      errCustom: 'Enter and confirm custom sheet size (example: 2000*1500)',
+      errEmptySize: function (n) { return 'Size field is empty in part ' + n; },
+      errEmptyQty: function (n) { return 'Quantity field is empty in part ' + n; },
+      errBadSize: function (n) { return 'Invalid size entered in part ' + n; },
+      errTextureFit: function (n, w, h) { return 'Part ' + n + ' (' + w + '*' + h + ') does not fit without rotation (disable grain lock)'; },
+      errBadQty: function (n) { return 'Enter valid quantity in part ' + n; },
+      errNoParts: 'Add at least one part to calculate',
+      sumSheets: 'Sheets',
+      sumParts: 'Parts',
+      sumKpd: 'Efficiency',
+      pcs: 'pcs',
+      sheetTitle: function (i, total) { return 'Sheet ' + i + ' of ' + total; },
+      dirLen: 'lengthwise',
+      dirWid: 'widthwise',
+      fillPct: 'fill'
+    }
+  };
+
+  const T = I18N[LANG];
+  document.title = T.title;
+  const BLOCK_MAP = window.CUT_ENGINES;
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  const styleEl = document.createElement('style');
+  styleEl.textContent = `
+    :root { --bg:#0f1115; --card:#181b22; --input-bg:#222631; --border:#2e3444; --text:#f3f5f8; --muted:#9aa3b5; --accent:#3b82f6; --accent-soft:rgba(59,130,246,0.16); --danger:#ef4444; --danger-soft:rgba(239,68,68,0.15); --success:#10b981; }
+    * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+    body { margin:0; padding:12px; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; display:flex; justify-content:center; }
+    #root { width:100%; display:flex; justify-content:center; }
+    .app { width:100%; max-width:440px; background:var(--card); border:1px solid var(--border); border-radius:20px; padding:16px; box-shadow:0 12px 32px rgba(0,0,0,0.45); }
+    .section-label { font-size:13px; font-weight:600; color:var(--muted); margin-bottom:8px; display:block; }
+    .materials-row { display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; margin-bottom:14px; }
+.pill-btn { grid-column:span 2; background:var(--input-bg); color:var(--text); border:1px solid var(--border); border-radius:999px; padding:10px 6px; font-size:13.5px; font-weight:600; cursor:pointer; text-align:center; user-select:none; }
+.pill-btn:nth-child(4), .pill-btn:nth-child(5) { grid-column:span 3; }
+    .pill-btn.active { background:var(--accent); border-color:var(--accent); color:#fff; box-shadow:0 4px 12px rgba(59,130,246,0.35); }
+    .mode-row { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; }
+    .mode-btn { background:var(--input-bg); color:var(--text); border:1px solid var(--border); border-radius:16px; padding:10px 8px; cursor:pointer; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; user-select:none; }
+    .mode-btn .title { font-size:12.5px; font-weight:600; text-align:center; }
+    .mode-btn .sub { font-size:13.5px; font-weight:700; color:var(--muted); }
+    .mode-btn.active { background:var(--accent-soft); border-color:var(--accent); color:#fff; }
+    .mode-btn.active .sub { color:#93c5fd; }
+    .custom-box { display:none; background:rgba(255,255,255,0.02); border:1px dashed var(--border); border-radius:14px; padding:10px; margin-bottom:14px; }
+    .custom-box.visible { display:block; }
+    .custom-row { display:flex; align-items:flex-end; justify-content:center; gap:8px; flex-wrap:wrap; }
+    .custom-prefix { font-size:13px; color:var(--muted); padding-bottom:11px; }
+    .custom-input-group { display:flex; flex-direction:column; align-items:center; }
+    .hint-above { font-size:11.5px; color:var(--muted); margin-bottom:4px; text-align:center; }
+    input[type="text"], input[type="tel"] { background:var(--input-bg); border:1px solid var(--border); color:var(--text); border-radius:12px; padding:10px 12px; font-size:15px; font-weight:600; outline:none; }
+    input:focus { border-color:var(--accent); }
+    input:disabled { opacity:0.75; background:#1a1e26; border-color:var(--success); }
+    input.error-field { border-color:var(--danger)!important; background:var(--danger-soft)!important; }
+    .custom-size-input { width:132px; text-align:center; }
+    .custom-actions { display:flex; gap:6px; }
+    .btn-confirm { background:var(--accent); color:#fff; border:none; border-radius:999px; padding:10px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
+    .btn-edit { background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:999px; padding:9px 10px; font-size:12.5px; cursor:pointer; }
+    .texture-box { display:none; align-items:center; gap:10px; background:var(--input-bg); border:1px solid var(--border); border-radius:12px; padding:10px 12px; margin-bottom:14px; cursor:pointer; user-select:none; }
+    .texture-box.visible { display:flex; }
+    .texture-box input { width:18px; height:18px; accent-color:var(--accent); margin:0; flex-shrink:0; }
+    .texture-box span { font-size:13px; font-weight:600; line-height:1.3; }
+    .kerf-block { margin-bottom:16px; }
+    .kerf-input { width:100%; }
+    .parts-list { display:flex; flex-direction:column; gap:10px; margin-bottom:14px; }
+    .part-row { display:flex; align-items:flex-end; gap:8px; }
+    .part-dot { width:12px; height:12px; border-radius:50%; flex-shrink:0; margin-bottom:14px; background:#4b5563; }
+    .part-size-col { flex:1; display:flex; flex-direction:column; }
+    .part-qty-col { width:76px; display:flex; flex-direction:column; }
+    .part-size-col input, .part-qty-col input { width:100%; }
+    .part-qty-col input { text-align:center; }
+    .btn-remove { background:transparent; border:none; color:var(--muted); font-size:22px; padding:6px 6px; margin-bottom:4px; cursor:pointer; }
+    .alert-box { display:none; background:var(--danger-soft); border:1px solid var(--danger); color:#fca5a5; border-radius:12px; padding:10px 12px; font-size:13px; margin-bottom:12px; }
+    .alert-box.visible { display:block; }
+    .btn-calc { width:100%; background:var(--accent); color:#fff; border:none; border-radius:999px; padding:14px; font-size:16px; font-weight:700; cursor:pointer; box-shadow:0 6px 18px rgba(59,130,246,0.35); }
+.results-section { display:none; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
+.results-section.visible { display:block; }
+.result-tabs { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
+.result-tabs.hidden { display:none; }
+.tab-btn { background:var(--input-bg); color:var(--text); border:1px solid var(--border); border-radius:14px; padding:10px 8px; cursor:pointer; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; user-select:none; }
+.tab-btn .t-title { font-size:12.5px; font-weight:700; text-align:center; }
+.tab-btn .t-sub { font-size:11.5px; color:var(--muted); }
+.tab-btn.active { background:var(--accent-soft); border-color:var(--accent); color:#fff; }
+.tab-btn.active .t-sub { color:#93c5fd; }
+.summary-bar { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; background:var(--input-bg); border-radius:12px; padding:10px 12px; font-size:12.5px; margin-bottom:14px; }
+.sheets-stack { display:flex; flex-direction:column; gap:16px; }
+.sheet-card { background:var(--input-bg); border:1px solid var(--border); border-radius:14px; padding:10px; }
+.sheet-header { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; font-size:12px; font-weight:600; color:var(--muted); margin-bottom:8px; }
+.sheet-canvas-wrap { margin:0 auto; background:#13161c; border:1px solid #3a4152; border-radius:6px; overflow:hidden; }
+.sheet-canvas-wrap svg { display:block; width:100%; height:auto; }
+.modal-backdrop { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:999; align-items:center; justify-content:center; padding:16px; }
+.modal-backdrop.visible { display:flex; }
+.modal-card { width:100%; max-width:360px; background:var(--card); border:1px solid var(--border); border-radius:18px; padding:18px; text-align:center; }
+.modal-text { font-size:14.5px; font-weight:600; line-height:1.45; margin-bottom:16px; }
+.modal-actions { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.btn-modal-yes { background:var(--accent); color:#fff; border:none; border-radius:999px; padding:11px; font-size:14px; font-weight:700; cursor:pointer; }
+.btn-modal-cancel { background:var(--input-bg); color:var(--text); border:1px solid var(--border); border-radius:999px; padding:11px; font-size:14px; font-weight:600; cursor:pointer; }
+`;
+document.head.appendChild(styleEl);
+const root = document.getElementById('root');
+const app = el('div', 'app');
+app.appendChild(el('span', 'section-label', T.material));
+const materialsRow = el('div', 'materials-row');
+const matKeys = new Array('ldsp', 'plywood', 'osb', 'metal', 'gkl');
+matKeys.forEach(function (k, idx) {
+const b = el('div', idx === 0 ? 'pill-btn active' : 'pill-btn', T.mats[k]);
+b.dataset.mat = k;
+materialsRow.appendChild(b);
+});
+app.appendChild(materialsRow);
+const modeRow = el('div', 'mode-row');
+const btnStandard = el('div', 'mode-btn active');
+btnStandard.appendChild(el('span', 'title', T.stdTitle));
+const standardSizeText = el('span', 'sub', '(2 800*2 070)');
+btnStandard.appendChild(standardSizeText);
+const btnCustom = el('div', 'mode-btn');
+btnCustom.appendChild(el('span', 'title', T.customTitle));
+modeRow.appendChild(btnStandard);
+modeRow.appendChild(btnCustom);
+app.appendChild(modeRow);
+const customBox = el('div', 'custom-box');
+const customRow = el('div', 'custom-row');
+customRow.appendChild(el('span', 'custom-prefix', T.customPrefix));
+const cGrp = el('div', 'custom-input-group');
+cGrp.appendChild(el('span', 'hint-above', T.customHint));
+const customSizeInput = el('input', 'custom-size-input');
+customSizeInput.type = 'text';
+customSizeInput.setAttribute('inputmode', 'tel');
+cGrp.appendChild(customSizeInput);
+customRow.appendChild(cGrp);
+const cAct = el('div', 'custom-actions');
+const btnConfirmCustom = el('button', 'btn-confirm', T.btnConfirm);
+btnConfirmCustom.type = 'button';
+const btnEditCustom = el('button', 'btn-edit', T.btnEdit);
+btnEditCustom.type = 'button';
+cAct.appendChild(btnConfirmCustom);
+cAct.appendChild(btnEditCustom);
+customRow.appendChild(cAct);
+customBox.appendChild(customRow);
+app.appendChild(customBox);
+const textureBox = el('label', 'texture-box visible');
+const textureCheck = el('input');
+textureCheck.type = 'checkbox';
+textureCheck.checked = true;
+textureCheck.addEventListener('change', function () {
+    hideAlert();
+    if (partsList.querySelector('.part-size-input').value.trim() !== '') {
+      btnCalc.click();
+    }
+  });
+textureBox.appendChild(textureCheck);
+textureBox.appendChild(el('span', '', T.textureLabel));
+app.appendChild(textureBox);
+textureBox.addEventListener('click', function () {
+    setTimeout(hideAlert, 10);
+  });
+const kerfBlock = el('div', 'kerf-block');
+kerfBlock.appendChild(el('label', 'section-label', T.kerfLabel));
+const kerfInput = el('input', 'kerf-input');
+kerfInput.type = 'tel';
+kerfInput.setAttribute('inputmode', 'numeric');
+kerfInput.value = '4';
+kerfBlock.appendChild(kerfInput);
+app.appendChild(kerfBlock);
+const partsList = el('div', 'parts-list');
+app.appendChild(partsList);
+const alertBox = el('div', 'alert-box');
+app.appendChild(alertBox);
+const btnCalc = el('button', 'btn-calc', T.btnCalc);
+btnCalc.type = 'button';
+app.appendChild(btnCalc);
+const resultsSection = el('div', 'results-section');
+const resultTabs = el('div', 'result-tabs');
+const tabGuillotine = el('div', 'tab-btn active');
+tabGuillotine.appendChild(el('span', 't-title', T.tabGuillotine));
+const subTabGuillotine = el('span', 't-sub');
+tabGuillotine.appendChild(subTabGuillotine);
+const tabEconomy = el('div', 'tab-btn');
+tabEconomy.appendChild(el('span', 't-title', T.tabEconomy));
+const subTabEconomy = el('span', 't-sub');
+tabEconomy.appendChild(subTabEconomy);
+resultTabs.appendChild(tabGuillotine);
+resultTabs.appendChild(tabEconomy);
+resultsSection.appendChild(resultTabs);
+const summaryBar = el('div', 'summary-bar');
+const sheetsStack = el('div', 'sheets-stack');
+resultsSection.appendChild(summaryBar);
+resultsSection.appendChild(sheetsStack);
+app.appendChild(resultsSection);
+root.appendChild(app);
+const textureModal = el('div', 'modal-backdrop');
+const modalCard = el('div', 'modal-card');
+const modalText = el('div', 'modal-text');
+const modalActions = el('div', 'modal-actions');
+const btnModalYes = el('button', 'btn-modal-yes', T.btnYes);
+btnModalYes.type = 'button';
+const btnModalCancel = el('button', 'btn-modal-cancel', T.btnCancel);
+btnModalCancel.type = 'button';
+modalActions.appendChild(btnModalYes);
+modalActions.appendChild(btnModalCancel);
+modalCard.appendChild(modalText);
+modalCard.appendChild(modalActions);
+textureModal.appendChild(modalCard);
+document.body.appendChild(textureModal);
+let currentMat = 'ldsp';
+let sizeMode = 'standard';
+let customConfirmed = false;
+let confirmedCustomW = 0;
+let confirmedCustomH = 0;
+let currentResultData = null;
+let pendingCalcPayload = null;
+function getSecretPartColor(index) {
+return 'hsl(' + Math.round((index * 137.508) % 360) + ', 78%, 56%)';
+}
+function autoFormatDimInput(inp) {
+    const pos = inp.selectionStart;
+    const raw = inp.value;
+    const formatted = raw.replace(/[^0-9.]+/g, '*');
+    if (raw !== formatted) {
+      inp.value = formatted;
+      if (pos !== null) inp.setSelectionRange(pos, pos);
+    }
+  }
+customSizeInput.addEventListener('input', function () {
+autoFormatDimInput(customSizeInput);
+});
+function parseDimension(str) {
+    if (!str) return null;
+    const cleaned = str.trim().replace(/[^0-9.]+/g, '*');
+    const parts = cleaned.split('*').filter(Boolean);
+    if (parts.length !== 2) return null;
+    const w = parseFloat(parts[0]);
+    const h = parseFloat(parts[1]);
+    if (isNaN(w) || isNaN(h) || w <= 0 || h <= 0) return null;
+    return { w: w, h: h };
+  }
+function showAlert(msg) {
+alertBox.textContent = msg;
+alertBox.classList.add('visible');
+}
+function hideAlert() {
+alertBox.classList.remove('visible');
+document.querySelectorAll('.error-field').forEach(function (n) { n.classList.remove('error-field'); });
+}
+materialsRow.addEventListener('click', function (e) {
+const btn = e.target.closest('.pill-btn');
+if (!btn) return;
+materialsRow.querySelectorAll('.pill-btn').forEach(function (b) { b.classList.remove('active'); });
+btn.classList.add('active');
+currentMat = btn.dataset.mat;
+const cfg = BLOCK_MAP[currentMat].cfg;
+standardSizeText.textContent = cfg.standardSize.label;
+kerfInput.value = cfg.defaultKerf;
+if (cfg.hasTextureOption) {
+textureBox.classList.add('visible');
+textureCheck.checked = true;
+} else {
+textureBox.classList.remove('visible');
+textureCheck.checked = false;
+}
+hideAlert();
+});
+btnStandard.addEventListener('click', function () {
+sizeMode = 'standard';
+btnStandard.classList.add('active');
+btnCustom.classList.remove('active');
+customBox.classList.remove('visible');
+hideAlert();
+});
+btnCustom.addEventListener('click', function () {
+sizeMode = 'custom';
+btnCustom.classList.add('active');
+btnStandard.classList.remove('active');
+customBox.classList.add('visible');
+if (!customConfirmed) { customSizeInput.disabled = false; customSizeInput.focus(); }
+hideAlert();
+});
+btnConfirmCustom.addEventListener('click', function () {
+hideAlert();
+const dim = parseDimension(customSizeInput.value);
+if (!dim) {
+customSizeInput.classList.add('error-field');
+showAlert(T.errCustom);
+return;
+}
+confirmedCustomW = dim.w;
+confirmedCustomH = dim.h;
+customConfirmed = true;
+customSizeInput.value = dim.w + '*' + dim.h;
+customSizeInput.disabled = true;
+});
+btnEditCustom.addEventListener('click', function () {
+customConfirmed = false;
+customSizeInput.disabled = false;
+customSizeInput.focus();
+hideAlert();
+});
+function createPartRow(index) {
+const row = el('div', 'part-row');
+const dot = el('span', 'part-dot');
+const sCol = el('div', 'part-size-col');
+const sLbl = el('span', 'hint-above part-label', T.partLabel(index));
+const sizeInp = el('input', 'part-size-input');
+sizeInp.type = 'text';
+sizeInp.setAttribute('inputmode', 'tel');
+sCol.appendChild(sLbl);
+sCol.appendChild(sizeInp);
+const qCol = el('div', 'part-qty-col');
+qCol.appendChild(el('span', 'hint-above', T.qtyLabel));
+const qtyInp = el('input', 'part-qty-input');
+qtyInp.type = 'tel';
+qtyInp.setAttribute('inputmode', 'numeric');
+qCol.appendChild(qtyInp);
+const rmBtn = el('button', 'btn-remove', '×');
+rmBtn.type = 'button';
+row.appendChild(dot);
+row.appendChild(sCol);
+row.appendChild(qCol);
+row.appendChild(rmBtn);
+function handleInput() {
+autoFormatDimInput(sizeInp);
+hideAlert();
+const rows = Array.from(partsList.querySelectorAll('.part-row'));
+if (rows.at(rows.length - 1) === row && (sizeInp.value.trim() !== '' || qtyInp.value.trim() !== '')) {
+createPartRow(rows.length + 1);
+}
+}
+sizeInp.addEventListener('input', handleInput);
+qtyInp.addEventListener('input', handleInput);
+rmBtn.addEventListener('click', function () {
+const rows = partsList.querySelectorAll('.part-row');
+if (rows.length <= 1) { sizeInp.value = ''; qtyInp.value = ''; hideAlert(); return; }
+row.remove();
+partsList.querySelectorAll('.part-row').forEach(function (r, idx) {
+r.querySelector('.part-label').textContent = T.partLabel(idx + 1);
+});
+hideAlert();
+});
+partsList.appendChild(row);
+}
+function renderSheetsList(sheets, shouldScroll) {
+const totalPieces = sheets.reduce(function (s, sh) { return s + sh.placed.length; }, 0);
+const totalUsedArea = sheets.reduce(function (s, sh) { return s + sh.usedArea; }, 0);
+const totalSheetArea = sheets.reduce(function (s, sh) { return s + sh.sheetW * sh.sheetH; }, 0);
+const avgKpd = totalSheetArea > 0 ? Math.round((totalUsedArea / totalSheetArea) * 100) : 0;
+summaryBar.innerHTML = '';
+const s1 = el('span'); s1.innerHTML = T.sumSheets + ': ' + sheets.length + ' ' + T.pcs + '';
+const s2 = el('span'); s2.innerHTML = T.sumParts + ': ' + totalPieces + ' ' + T.pcs + '';
+const s3 = el('span'); s3.innerHTML = T.sumKpd + ': ' + avgKpd + '%';
+summaryBar.appendChild(s1);
+summaryBar.appendChild(s2);
+summaryBar.appendChild(s3);
+sheetsStack.innerHTML = '';
+const svgNS = ['http:/', 'www.w3.org', '2000', 'svg'].join('/');
+sheets.forEach(function (sheet, idx) {
+const card = el('div', 'sheet-card');
+const fillPct = Math.round((sheet.usedArea / (sheet.sheetW * sheet.sheetH)) * 100);
+const dirLabel = sheet.rotatedSheet ? T.dirWid : T.dirLen;
+const isVertical = sheet.sheetH > sheet.sheetW;
+const widthPct = isVertical ? Math.max(36, Math.round((sheet.sheetW / sheet.sheetH) * 100)) : 100;
+const strokeW = Math.max(4, Math.max(sheet.sheetW, sheet.sheetH) / 280);
+const hdr = el('div', 'sheet-header');
+hdr.appendChild(el('span', '', T.sheetTitle(idx + 1, sheets.length)));
+hdr.appendChild(el('span', '', sheet.sheetW + '*' + sheet.sheetH + ' (' + dirLabel + ', ' + T.fillPct + ': ' + fillPct + '%)'));
+card.appendChild(hdr);
+const wrap = el('div', 'sheet-canvas-wrap');
+wrap.style.width = widthPct + '%';
+const svg = document.createElementNS(svgNS, 'svg');
+svg.setAttribute('viewBox', '0 0 ' + sheet.sheetW + ' ' + sheet.sheetH);
+sheet.placed.forEach(function (p) {
+const rect = document.createElementNS(svgNS, 'rect');
+rect.setAttribute('x', p.x);
+rect.setAttribute('y', p.y);
+rect.setAttribute('width', p.w);
+rect.setAttribute('height', p.h);
+rect.setAttribute('fill', '#333a48');
+rect.setAttribute('stroke', '#0f1115');
+rect.setAttribute('stroke-width', strokeW);
+svg.appendChild(rect);
+});
+wrap.appendChild(svg);
+card.appendChild(wrap);
+sheetsStack.appendChild(card);
+});
+resultsSection.classList.add('visible');
+if (shouldScroll) {
+resultsSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+}
+function executeCalculation(payload) {
+const result = BLOCK_MAP[payload.mat].run(payload);
+currentResultData = { result: result };
+if (result.singleMode) {
+resultTabs.classList.add('hidden');
+renderSheetsList(result.singleMode, true);
+} else {
+resultTabs.classList.remove('hidden');
+subTabGuillotine.textContent = T.sheetsCount(result.guillotine.length);
+subTabEconomy.textContent = T.sheetsCount(result.economy.length);
+tabGuillotine.classList.add('active');
+tabEconomy.classList.remove('active');
+renderSheetsList(result.guillotine, true);
+}
+}
+tabGuillotine.addEventListener('click', function () {
+if (!currentResultData || currentResultData.result.singleMode) return;
+tabGuillotine.classList.add('active');
+tabEconomy.classList.remove('active');
+renderSheetsList(currentResultData.result.guillotine, false);
+});
+tabEconomy.addEventListener('click', function () {
+if (!currentResultData || currentResultData.result.singleMode) return;
+tabEconomy.classList.add('active');
+tabGuillotine.classList.remove('active');
+renderSheetsList(currentResultData.result.economy, false);
+});
+btnModalYes.addEventListener('click', function () {
+textureModal.classList.remove('visible');
+if (pendingCalcPayload) { executeCalculation(pendingCalcPayload); pendingCalcPayload = null; }
+});
+btnModalCancel.addEventListener('click', function () {
+textureModal.classList.remove('visible');
+pendingCalcPayload = null;
+});
+btnCalc.addEventListener('click', function () {
+hideAlert();
+resultsSection.classList.remove('visible');
+const cfg = BLOCK_MAP[currentMat].cfg;
+let sheetW, sheetH;
+if (sizeMode === 'standard') {
+sheetW = cfg.standardSize.w;
+sheetH = cfg.standardSize.h;
+} else {
+if (!customConfirmed) {
+const dim = parseDimension(customSizeInput.value);
+if (!dim) { customSizeInput.classList.add('error-field'); showAlert(T.errCustom); return; }
+confirmedCustomW = dim.w; confirmedCustomH = dim.h; customConfirmed = true;
+customSizeInput.value = dim.w + '*' + dim.h; customSizeInput.disabled = true;
+}
+sheetW = confirmedCustomW;
+sheetH = confirmedCustomH;
+}
+const kerf = Math.max(0, parseFloat(kerfInput.value) || 0);
+const hasTexture = cfg.hasTextureOption && textureCheck.checked;
+const rows = Array.from(partsList.querySelectorAll('.part-row'));
+const validItems = new Array();
+for (let i = 0; i < rows.length; i++) {
+const row = rows.at(i);
+const num = i + 1;
+const sizeInp = row.querySelector('.part-size-input');
+const qtyInp = row.querySelector('.part-qty-input');
+const rawSize = sizeInp.value.trim();
+const rawQty = qtyInp.value.trim();
+if (rawSize === '' && rawQty === '') continue;
+if (rawSize === '' && rawQty !== '') { sizeInp.classList.add('error-field'); showAlert(T.errEmptySize(num)); return; }
+if (rawSize !== '' && rawQty === '') { qtyInp.classList.add('error-field'); showAlert(T.errEmptyQty(num)); return; }
+const dim = parseDimension(rawSize);
+if (!dim) { sizeInp.classList.add('error-field'); showAlert(T.errBadSize(num)); return; }
+const qty = parseInt(rawQty, 10);
+if (isNaN(qty) || qty <= 0) { qtyInp.classList.add('error-field'); showAlert(T.errBadQty(num)); return; }
+const fitsNormal = dim.w <= sheetW && dim.h <= sheetH;
+const fitsRotated = dim.h <= sheetW && dim.w <= sheetH;
+if (hasTexture) {
+if (!fitsNormal) {
+sizeInp.classList.add('error-field');
+showAlert(fitsRotated ? T.errTextureFit(num, dim.w, dim.h) : T.errBadSize(num));
+return;
+}
+} else if (!fitsNormal && !fitsRotated) {
+sizeInp.classList.add('error-field');
+showAlert(T.errBadSize(num));
+return;
+}
+validItems.push({ partNum: num, w: dim.w, h: dim.h, qty: qty, color: getSecretPartColor(i) });
+}
+if (validItems.length === 0) {
+const firstSize = partsList.querySelector('.part-size-input');
+if (firstSize) firstSize.classList.add('error-field');
+showAlert(T.errNoParts);
+return;
+}
+const payload = { mat: currentMat, sizeMode: sizeMode, customW: confirmedCustomW, customH: confirmedCustomH, kerf: kerf, hasTexture: hasTexture, items: validItems };
+if (cfg.hasTextureOption) {
+pendingCalcPayload = payload;
+modalText.textContent = hasTexture ? T.confirmWithTexture : T.confirmNoTexture;
+textureModal.classList.add('visible');
+return;
+}
+executeCalculation(payload);
+});
+createPartRow(1);
+})();
+  </script>
+   <script>
+    (function(){
+      var s = document.createElement('script');
+      s.src = ['https:', '', 'cdnjs' + '.cloudflare' + '.com', 'ajax', 'libs', 'jspdf', '2.5.1', 'jspdf.umd.min.js'].join('/');
+      document.head.appendChild(s);
+    })();
+  </script>
+  <script>
+(function () {
+  var isRu = (navigator.language || 'ru').toLowerCase().indexOf('ru') === 0;
+    var LEGAL_TEXT = isRu ? [
+    '1. ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ',
+    '1.1. Сервис (Программный комплекс) — совокупность программно-аппаратных средств, алгоритмических модулей и клиентских сценариев, размещенных в сети Интернет и предназначенных для автоматизированного геометрического моделирования размещения прямоугольных контуров на заданной плоскости.',
+    '1.2. Администрация — лицо, обладающее исключительными правами на Сервис, осуществляющее его техническое сопровождение и управление.',
+    '1.3. Пользователь — любое дееспособное физическое лицо, индивидуальный предприниматель или представитель юридического лица, осуществившее доступ к Сервису.',
+    '1.4. Исходные параметры — совокупность числовых и логических значений, самостоятельно вводимых Пользователем (габариты листа, размеры и количество деталей, толщина пропила, параметры ориентации структуры).',
+    '',
+    '2. ОБЩИЕ ПОЛОЖЕНИЯ И АКЦЕПТ',
+    '2.1. Настоящее Соглашение является публичной офертой. Начало использования Сервиса в любой форме, заполнение полей, запуск расчетов или нажатие кнопки подтверждения означает полное и безоговорочное принятие Пользователем всех условий настоящего Соглашения.',
+    '2.2. При несогласии с любым пунктом Пользователь обязан незамедлительно прекратить использование Сервиса и покинуть страницу.',
+    '2.3. Факт совершения Пользователем действий по принятию условий настоящего Соглашения (установка отметки о согласии и нажатие кнопки подтверждения) фиксируется программными средствами в локальном хранилище браузера устройства Пользователя (localStorage) и признается Сторонами надлежащим и достаточным доказательством акцепта настоящего Соглашения при данном и всех последующих обращениях Пользователя к Сервису с данного устройства. В случае очистки памяти браузера, использования режима инкогнито либо доступа с иного устройства Пользователь обязуется пройти процедуру акцепта повторно.',
+    '',
+    '3. ПРЕДМЕТ СОГЛАШЕНИЯ (УСЛОВИЯ «КАК ЕСТЬ»)',
+    '3.1. Администрация предоставляет Пользователю простую (неисключительную) лицензию на использование вычислительного функционала Сервиса.',
+    '3.2. Сервис предоставляется на условиях «как есть» (AS IS). Администрация не гарантирует соответствие результатов субъективным ожиданиям Пользователя или технологическим регламентам конкретного оборудования.',
+    '',
+    '4. ПРАВА И ОБЯЗАННОСТИ СТОРОН',
+    '4.1. Пользователь обязуется использовать Сервис исключительно в законных целях и не предпринимать попыток несанкционированного доступа, декомпиляции, дизассемблирования, модификации клиентского кода, обхода технических средств защиты и проведения нагрузочных атак. Любые подобные действия рассматриваются как нарушение исключительных прав и информационной безопасности, влекущее за собой гражданско-правовую, административную и уголовную ответственность в соответствии с применимым законодательством, с правом Администрации взыскать убытки и компенсацию в полном объеме.',
+    '4.2. Администрация вправе модифицировать алгоритмы расчета, визуальное оформление, состав поддерживаемых параметров, структуру, стоимость и порядок предоставления формируемых выходных документов и платных функциональных возможностей, а также любые иные характеристики Сервиса по собственному усмотрению без предварительного или последующего согласования с Пользователем.',
+    '',
+    '5. СПРАВОЧНЫЙ ХАРАКТЕР ИНФОРМАЦИИ И ОТКАЗ ОТ ОТВЕТСТВЕННОСТИ',
+    '5.1. Вся информация, числовые показатели, коэффициенты использования площади, графические схемы размещения и формируемые на их основе электронные документы носят исключительно справочный, информационный и вспомогательный характер и не являются технической или конструкторской документацией.',
+    '5.2. Пользователь несет полную, исключительную и единоличную ответственность за корректность всех Исходных параметров, вводимых в Сервис. Пользователь обязуется самостоятельно перепроверять:',
+    '— правильность указания геометрических размеров (длины и ширины) листа материала;',
+    '— соответствие введенных размеров и количества каждой детали требованиям собственного проекта;',
+    '— корректность задания величины технологического припуска на пропил (рез);',
+    '— правильность выбора режима компоновки (гильотинный рез либо оптимизация остатка);',
+    '— правильность установки или снятия отметки об учете направления текстуры (рисунка, волокон, структуры) материала, понимая, что отключение данного параметра разрешает поворот деталей на 90 градусов.',
+    '5.3. Визуализация на экране является условным схематическим изображением (не в масштабе 1:1). Особенности цветопередачи, разрешения экрана, настройки браузера, а также допустимые математические округления долей миллиметра при расчетах не являются недостатком Сервиса. До начала фактической резки или распиловки материала Пользователь обязан самостоятельно провести полную проверку полученной карты и итогового документа.',
+    '5.4. Сервис не предназначен для проектирования несущих строительных конструкций, авиационной, автомобильной, медицинской техники и иных объектов повышенной опасности.',
+    '5.5. Администрация ни при каких обстоятельствах не несет ответственности перед Пользователем или третьими лицами за любые прямые, косвенные, случайные или последующие убытки, включая порчу, повреждение или брак листовых материалов, расходы на закупку нового сырья, простой оборудования, срыв сроков и упущенную выгоду. Администрация не производит никакой материальной, денежной или иной компенсации стоимости испорченного Пользователем материала ни при каких условиях.',
+    '5.6. Администрация не несет ответственности за сбои в работе банковских систем, платежных агрегаторов, операторов связи, сети Интернет, а также за действия Пользователя, повлекшие утрату сформированного файла.',
+    '5.7. Оплата платных функций по формированию файлов (PDF и PNG) взимается исключительно за техническую услугу автоматической генерации электронных файлов. С момента успешного формирования файлов услуга считается оказанной в полном объеме, а уплаченные средства возврату не подлежат. В любом случае совокупная ответственность Администрации строго ограничивается суммой, фактически уплаченной Пользователем за формирование последнего комплекта файлов.',
+    '',
+    '6. ИНТЕЛЛЕКТУАЛЬНАЯ СОБСТВЕННОСТЬ И ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ',
+    '6.1. Программный код, алгоритмы и дизайн-система являются интеллектуальной собственностью Администрации.',
+    '6.2. Споры разрешаются в претензионном порядке со сроком рассмотрения письменной претензии 30 календарных дней.'
+  ].join('\n') : [
+    '1. DEFINITIONS AND GENERAL TERMS',
+    '1.1. Service (Software Complex) means the set of software, hardware, algorithmic modules, and client scripts hosted on the Internet and designed for automated geometric layout modeling of rectangular contours on a given plane.',
+    '1.2. Administration means the entity holding exclusive rights to the Service, responsible for its technical maintenance, administration, and management.',
+    '1.3. User means any legally capable individual, sole proprietor, or authorized representative of a legal entity accessing the Service.',
+    '1.4. Input Parameters means the set of numerical and logical values entered independently by the User (sheet dimensions, part sizes and quantities, saw kerf thickness, and surface orientation settings).',
+    '',
+    '2. GENERAL PROVISIONS AND ACCEPTANCE',
+    '2.1. This Agreement constitutes a public offer. Accessing the Service in any form, filling out fields, running calculations, or clicking the confirmation button signifies full and unconditional acceptance of all terms of this Agreement.',
+    '2.2. If the User disagrees with any provision, the User must immediately stop using the Service and leave the page.',
+    '2.3. Acceptance of this Agreement (checking the consent box and clicking confirmation) is recorded in the local storage of the User\'s browser (localStorage) and serves as valid proof of acceptance for current and all subsequent visits from that device. If browser storage is cleared, incognito mode is used, or a different device is accessed, the User must re-accept the Agreement.',
+    '',
+    '3. SUBJECT OF THE AGREEMENT ("AS IS" TERMS)',
+    '3.1. The Administration grants the User a non-exclusive license to use the computational functionality of the Service.',
+    '3.2. The Service is provided strictly on an "AS IS" and "AS AVAILABLE" basis. The Administration does not guarantee that results will meet the User\'s subjective expectations or specific equipment standards.',
+    '',
+    '4. RIGHTS AND OBLIGATIONS OF THE PARTIES',
+    '4.1. The User undertakes to use the Service solely for lawful purposes and not to attempt unauthorized access, decompilation, disassembly, modification of client code, bypassing technical protections, or conducting load attacks. Any such actions violate intellectual property and cybersecurity laws, entailing civil, administrative, and criminal liability, with the Administration reserving the right to recover full damages and compensation.',
+    '4.2. The Administration reserves the right to modify calculation algorithms, visual design, supported parameters, structure, pricing, and delivery procedures for output documents and paid features, as well as any other characteristics of the Service, at its sole discretion without prior or subsequent approval from the User.',
+    '',
+    '5. REFERENCE NATURE OF INFORMATION AND DISCLAIMER OF LIABILITY',
+    '5.1. All information, numerical values, area utilization ratios, graphical layout diagrams, and generated electronic documents are provided strictly for reference, informational, and auxiliary purposes only and do not constitute official engineering or manufacturing documentation.',
+    '5.2. The User bears full, exclusive, and sole responsibility for the accuracy of all Input Parameters entered into the Service, including verifying:',
+    '— exact geometric dimensions (length and width) of the material sheet;',
+'— compliance of entered part dimensions and quantities with the User\'s project requirements;',
+'— accuracy of the saw kerf allowance;',
+'— selection of the layout mode (guillotine cut or offcut optimization);',
+'— enabling or disabling the grain/texture orientation lock, understanding that disabling this setting permits 90-degree rotation of parts.',
+'5.3. Screen previews are schematic representations (not 1:1 scale). Color rendering, screen resolution, browser settings, and minor mathematical rounding differences do not constitute a defect. Before physically cutting or sawing any material, the User must independently verify the generated map and output files.',
+'5.4. The Service is not intended for designing load-bearing building structures, aviation, automotive, medical equipment, or other high-risk objects.',
+'5.5. Under no circumstances shall the Administration be liable to the User or third parties for any direct, indirect, incidental, or consequential damages, including spoilage, damage, or defects in sheet materials, costs of purchasing new raw materials, equipment downtime, missed deadlines, or lost profits. The Administration provides zero monetary or material compensation for ruined materials under any conditions.',
+'5.6. The Administration is not liable for failures of banking systems, payment gateways, telecom operators, Internet providers, or User actions resulting in the loss of generated files.',
+'5.7. Fees paid for generating downloadable files (PDF and PNG) cover the automated technical generation service only. Once files are successfully generated and made available for download, the service is deemed rendered in full and paid amounts are non-refundable. In all cases, the total aggregate liability of the Administration is strictly limited to the amount actually paid by the User for the last generated file pack.',
+'',
+'6. INTELLECTUAL PROPERTY AND FINAL PROVISIONS',
+'6.1. Software code, algorithms, and design system are the intellectual property of the Administration.',
+    '6.2. Disputes shall be settled through a mandatory pre-trial claim procedure with a 30-calendar-day review period.'
+  ].join('\n');
+
+  var isBelarus = false;
+  try {
+    var tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    if (tz.indexOf('Minsk') !== -1) isBelarus = true;
+  } catch (e) {}
+
+   var priceLabel = isBelarus ? '3.00\u00A0BYN' : '85\u00A0руб.';
+
+  var TXT = isRu ? {
+    checkLabel: 'Я принимаю пользовательское соглашение',
+    confirmBtn: 'Подтвердить',
+    showLegalBtn: 'Пользовательское соглашение',
+    footerLink: 'Пользовательское соглашение',
+    btnHead: 'Хотите скачать комплект файлов (PDF А4 + PNG) — ' + priceLabel + '\nс маркировкой каждой детали (номер и размер):',
+    btnLine1: '— PDF формата А4 для печати на цветном и Ч/Б принтерах;',
+    btnLine2: '— PNG-файл высокого разрешения с присвоением деталям цвета.',
+    generating: 'Формируем PDF А4 и PNG...',
+    docHeader: 'РАСЧЁТНАЯ КАРТА РАЗМЕЩЕНИЯ ДЕТАЛЕЙ (СПРАВОЧНЫЙ МАТЕРИАЛ)',
+    specTitle: 'Сводная спецификация заказа',
+    colNum: '№',
+    colColor: 'Цвет',
+    colSize: 'Размер (мм)',
+    colQty: 'Кол-во',
+    colArea: 'Площадь (м²)',
+    sheetWord: 'Лист',
+    ofWord: 'из',
+    fillWord: 'Заполнение',
+    legendTitle: 'Детали на данном листе:'
+  } : {
+    checkLabel: 'I accept the User Agreement',
+    confirmBtn: 'Confirm',
+    showLegalBtn: 'User Agreement',
+    footerLink: 'User Agreement',
+    btnHead: 'Download File Pack (PDF A4 + PNG) — ' + priceLabel + '\nwith part numbering and dimensions:',
+    btnLine1: '— A4 PDF file for color and B&W printing;',
+    btnLine2: '— High-resolution PNG file with color-coded parts.',
+    generating: 'Generating PDF A4 & PNG...',
+    docHeader: 'SHEET LAYOUT CALCULATION MAP (REFERENCE MATERIAL)',
+    specTitle: 'Order Summary Specification',
+    colNum: 'No.',
+    colColor: 'Color',
+    colSize: 'Size (mm)',
+    colQty: 'Qty',
+    colArea: 'Area (m²)',
+    sheetWord: 'Sheet',
+    ofWord: 'of',
+    fillWord: 'Fill',
+    legendTitle: 'Parts on this sheet:'
+  };
+
+  document.addEventListener('wheel', function (e) { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
+  document.addEventListener('keydown', function (e) { if (e.ctrlKey && (e.key === '+' || e.key === '-' || e.key === '=' || e.key === '0')) e.preventDefault(); });
+  document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+  document.addEventListener('touchmove', function (e) { if (e.touches && e.touches.length > 1) e.preventDefault(); }, { passive: false });
+  document.addEventListener('contextmenu', function (e) { if (e.target.closest('.results-section')) e.preventDefault(); });
+
+  var st = document.createElement('style');
+  st.textContent = '.results-section, .sheet-canvas-wrap, svg { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }' +
+    '.pro-footer { text-align:center; margin-top:14px; padding-top:10px; border-top:1px solid #2e3444; }' +
+    '.pro-footer-link { color:#9aa3b5; font-size:12px; text-decoration:underline; cursor:pointer; background:none; border:none; }' +
+    '.pro-big-dl-btn { width:100%; background:linear-gradient(135deg, #10b981 0%, #059669 100%); color:#fff; border:none; border-radius:14px; padding:11px 14px; text-align:left; cursor:pointer; box-shadow:0 5px 15px rgba(16,185,129,0.32); display:flex; flex-direction:column; gap:5px; margin:10px 0; }' +
+    '.pro-big-dl-btn:active { transform:scale(0.99); }' +
+    '.pro-big-dl-btn:disabled { opacity:0.65; cursor:wait; }' +
+    '.pro-big-dl-head { font-size:13.5px; font-weight:700; line-height:1.3; white-space:pre-line; }' +
+    '.pro-big-dl-sub { font-size:11.5px; font-weight:500; line-height:1.3; opacity:0.95; padding-left:2px; }' +
+    '.pro-modal-bg { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.84); z-index:9999; align-items:center; justify-content:center; padding:14px; }' +
+    '.pro-modal-bg.open { display:flex; }' +
+    '.pro-modal-box { width:100%; max-width:390px; background:#181b22; border:1px solid #2e3444; border-radius:18px; padding:20px 18px 14px; color:#f3f5f8; box-shadow:0 16px 40px rgba(0,0,0,0.65); display:flex; flex-direction:column; align-items:center; }' +
+    '.pro-legal-scroll { display:none; width:100%; max-height:48vh; overflow-y:auto; background:#0f1115; border:1px solid #2e3444; border-radius:12px; padding:12px; font-size:12px; line-height:1.5; color:#cbd5e1; white-space:pre-line; margin-bottom:14px; text-align:left; }' +
+    '.pro-legal-scroll.expanded { display:block; }' +
+    '.pro-check-row { display:flex; align-items:center; justify-content:center; gap:10px; font-size:14px; font-weight:600; color:#f3f5f8; cursor:pointer; margin-bottom:14px; user-select:none; }' +
+    '.pro-check-row input { width:20px; height:20px; accent-color:#3b82f6; margin:0; cursor:pointer; flex-shrink:0; }' +
+    '.pro-confirm-btn { width:100%; background:#3b82f6; color:#fff; border:none; border-radius:999px; padding:13px 16px; font-size:15px; font-weight:700; cursor:pointer; transition:opacity 0.15s; }' +
+    '.pro-confirm-btn:disabled { opacity:0.38; cursor:not-allowed; }' +
+    '.pro-subtle-btn { margin-top:12px; background:transparent; border:none; color:#64748b; font-size:11.5px; text-decoration:underline; cursor:pointer; padding:4px 8px; }';
+  document.head.appendChild(st);
+
+  var legalModal = document.createElement('div');
+  legalModal.className = 'pro-modal-bg';
+  var legalBox = document.createElement('div');
+  legalBox.className = 'pro-modal-box';
+
+  var legalTextDiv = document.createElement('div');
+  legalTextDiv.className = 'pro-legal-scroll';
+  legalTextDiv.textContent = LEGAL_TEXT;
+
+  var checkLabel = document.createElement('label');
+  checkLabel.className = 'pro-check-row';
+  var checkInp = document.createElement('input');
+  checkInp.type = 'checkbox';
+  var checkSpan = document.createElement('span');
+  checkSpan.textContent = TXT.checkLabel;
+  checkLabel.appendChild(checkInp);
+  checkLabel.appendChild(checkSpan);
+
+  var confirmBtn = document.createElement('button');
+  confirmBtn.className = 'pro-confirm-btn';
+  confirmBtn.type = 'button';
+  confirmBtn.disabled = true;
+  confirmBtn.textContent = TXT.confirmBtn;
+
+  var showLegalBtn = document.createElement('button');
+  showLegalBtn.className = 'pro-subtle-btn';
+  showLegalBtn.type = 'button';
+  showLegalBtn.textContent = TXT.showLegalBtn;
+
+  legalBox.appendChild(legalTextDiv);
+  legalBox.appendChild(checkLabel);
+  legalBox.appendChild(confirmBtn);
+  legalBox.appendChild(showLegalBtn);
+  legalModal.appendChild(legalBox);
+  document.body.appendChild(legalModal);
+
+  checkInp.addEventListener('change', function () {
+    confirmBtn.disabled = !checkInp.checked;
+  });
+
+  showLegalBtn.addEventListener('click', function () {
+    legalTextDiv.classList.toggle('expanded');
+    legalTextDiv.scrollTop = 0;
+  });
+
+    var STORAGE_KEY = 'cut_calc_legal_accepted_v2';
+  if (!localStorage.getItem(STORAGE_KEY)) {
+    legalModal.classList.add('open');
+  }
+
+  confirmBtn.addEventListener('click', function () {
+    if (!localStorage.getItem(STORAGE_KEY) && !checkInp.checked) return;
+    localStorage.setItem(STORAGE_KEY, '1');
+    legalModal.classList.remove('open');
+  });
+
+  var appEl = document.querySelector('.app');
+  if (appEl) {
+    var brandHdr = document.createElement('div');
+    brandHdr.style.cssText = 'text-align:center; padding:4px 0 12px; font-weight:800; font-size:clamp(21px, 6vw, 27px); letter-spacing:-0.4px; color:#f8fafc;';
+    brandHdr.textContent = 'РаскройЛистПро';
+    appEl.insertBefore(brandHdr, appEl.firstChild);
+
+    var footer = document.createElement('div');
+    footer.className = 'pro-footer';
+    var fLink = document.createElement('button');
+    fLink.className = 'pro-footer-link';
+    fLink.type = 'button';
+    fLink.textContent = TXT.footerLink;
+    fLink.addEventListener('click', function () {
+      legalTextDiv.classList.add('expanded');
+      legalTextDiv.scrollTop = 0;
+      if (localStorage.getItem(STORAGE_KEY)) {
+        checkLabel.style.display = 'none';
+        showLegalBtn.style.display = 'none';
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = isRu ? 'Закрыть' : 'Close';
+      }
+      legalModal.classList.add('open');
+    });
+    footer.appendChild(fLink);
+    appEl.appendChild(footer);
+  }
+  function createBigDownloadButton() {
+    var btn = document.createElement('button');
+    btn.className = 'pro-big-dl-btn';
+    btn.type = 'button';
+
+
+    var head = document.createElement('div');
+    head.className = 'pro-big-dl-head';
+    head.textContent = TXT.btnHead;
+
+    var line1 = document.createElement('div');
+    line1.className = 'pro-big-dl-sub';
+    line1.textContent = TXT.btnLine1;
+
+    var line2 = document.createElement('div');
+    line2.className = 'pro-big-dl-sub';
+    line2.textContent = TXT.btnLine2;
+
+    btn.appendChild(head);
+    btn.appendChild(line1);
+    btn.appendChild(line2);
+    btn.addEventListener('click', function () {
+      generateAndDownloadPack(btn);
+    });
+    return btn;
+  }
+
+  var resultsSec = document.querySelector('.results-section');
+  var sheetsStack = document.querySelector('.sheets-stack');
+  if (resultsSec && sheetsStack) {
+    var topDlBtn = createBigDownloadButton();
+    var bottomDlBtn = createBigDownloadButton();
+    resultsSec.insertBefore(topDlBtn, sheetsStack);
+    resultsSec.appendChild(bottomDlBtn);
+  }
+
+  var lastRunData = null;
+
+  if (window.CUT_ENGINES) {
+    Object.keys(window.CUT_ENGINES).forEach(function (matKey) {
+      var origRun = window.CUT_ENGINES[matKey].run;
+      window.CUT_ENGINES[matKey].run = function (params) {
+        var res = origRun(params);
+        lastRunData = { matKey: matKey, params: params, result: res };
+        return res;
+      };
+    });
+  }
+
+  var PASTEL_PALETTE = [
+    '#bae6fd', '#bbf7d0', '#fde68a', '#fbcfe8', '#ddd6fe',
+    '#fed7aa', '#99f6e4', '#fecaca', '#e9d5ff', '#d9f99d',
+    '#bfdbfe', '#fef08a', '#f5d0fe', '#a7f3d0', '#cbd5e1'
+  ];
+
+  function getPastelColor(partNum) {
+    return PASTEL_PALETTE[(partNum - 1) % PASTEL_PALETTE.length];
+  }
+
+  function getActiveSheetsList() {
+    if (!lastRunData) return null;
+    var res = lastRunData.result;
+    if (res.singleMode) return res.singleMode;
+    var tabs = document.querySelectorAll('.result-tabs .tab-btn');
+    if (tabs.length >= 2 && tabs[1].classList.contains('active')) {
+      return res.economy;
+    }
+    return res.guillotine;
+  }
+
+  function renderSpecCanvas(sheets, params, matName) {
+    var W = 1240;
+    var rowsCount = params.items.length;
+    var H = Math.max(700, 420 + rowsCount * 46);
+    var canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    var ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 28px Arial, sans-serif';
+    ctx.fillText(TXT.docHeader, 50, 65);
+
+    ctx.font = '20px Arial, sans-serif';
+    ctx.fillStyle = '#334155';
+    var summaryText = document.querySelector('.summary-bar') ? document.querySelector('.summary-bar').innerText.replace(/\n/g, '   |   ') : '';
+    ctx.fillText(matName + '   |   ' + summaryText, 50, 110);
+
+    ctx.font = 'bold 22px Arial, sans-serif';
+    ctx.fillStyle = '#0f172a';
+    ctx.fillText(TXT.specTitle, 50, 165);
+
+    var startY = 190;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(50, startY, W - 100, 44);
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(50, startY, W - 100, 44);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 18px Arial, sans-serif';
+    ctx.fillText(TXT.colNum, 70, startY + 29);
+    ctx.fillText(TXT.colColor, 150, startY + 29);
+    ctx.fillText(TXT.colSize, 270, startY + 29);
+    ctx.fillText(TXT.colQty, 560, startY + 29);
+    ctx.fillText(TXT.colArea, 760, startY + 29);
+
+    params.items.forEach(function (it, idx) {
+      var y = startY + 44 + idx * 44;
+      ctx.fillStyle = idx % 2 === 0 ? '#ffffff' : '#f8fafc';
+      ctx.fillRect(50, y, W - 100, 44);
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.strokeRect(50, y, W - 100, 44);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 18px Arial, sans-serif';
+      ctx.fillText('№' + it.partNum, 70, y + 29);
+
+      ctx.fillStyle = getPastelColor(it.partNum);
+      ctx.fillRect(150, y + 9, 46, 26);
+      ctx.strokeStyle = '#1e293b';
+      ctx.strokeRect(150, y + 9, 46, 26);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '18px Arial, sans-serif';
+      ctx.fillText(it.w + ' × ' + it.h, 270, y + 29);
+      ctx.fillText(String(it.qty), 560, y + 29);
+      var areaM2 = ((it.w * it.h * it.qty) / 1000000).toFixed(3);
+      ctx.fillText(areaM2, 760, y + 29);
+    });
+
+    return canvas;
+  }
+
+  function renderSheetCanvas(sheet, index, total) {
+    var W = 1240;
+    var H = 1754;
+    var canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    var ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, H);
+
+    var fillPct = Math.round((sheet.usedArea / (sheet.sheetW * sheet.sheetH)) * 100);
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 26px Arial, sans-serif';
+    ctx.fillText(TXT.sheetWord + ' ' + (index + 1) + ' ' + TXT.ofWord + ' ' + total + '   (' + sheet.sheetW + ' × ' + sheet.sheetH + ' мм, ' + TXT.fillWord + ': ' + fillPct + '%)', 50, 65);
+
+    var maxDrawW = W - 100;
+    var maxDrawH = 1120;
+    var scale = Math.min(maxDrawW / sheet.sheetW, maxDrawH / sheet.sheetH);
+    var drawW = sheet.sheetW * scale;
+    var drawH = sheet.sheetH * scale;
+    var offsetX = (W - drawW) / 2;
+    var offsetY = 95;
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(offsetX, offsetY, drawW, drawH);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(offsetX, offsetY, drawW, drawH);
+
+    var sheetCounts = {};
+
+    sheet.placed.forEach(function (p) {
+      if (!sheetCounts[p.partNum]) {
+        sheetCounts[p.partNum] = { partNum: p.partNum, w: p.w, h: p.h, count: 0 };
+      }
+      sheetCounts[p.partNum].count += 1;
+
+      var rx = offsetX + p.x * scale;
+      var ry = offsetY + p.y * scale;
+      var rw = p.w * scale;
+      var rh = p.h * scale;
+
+      ctx.fillStyle = getPastelColor(p.partNum);
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(rx, ry, rw, rh);
+
+      var fullLabel = '№' + p.partNum + ' (' + p.w + '×' + p.h + ')';
+      var shortLabel = '№' + p.partNum;
+      var numOnly = String(p.partNum);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      if (rw >= 115 && rh >= 34) {
+        ctx.font = 'bold 15px Arial, sans-serif';
+        ctx.fillText(fullLabel, rx + rw / 2, ry + rh / 2);
+      } else if (rh >= 115 && rw >= 34) {
+        ctx.save();
+        ctx.translate(rx + rw / 2, ry + rh / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.font = 'bold 15px Arial, sans-serif';
+        ctx.fillText(fullLabel, 0, 0);
+        ctx.restore();
+      } else if (rw >= 42 && rh >= 24) {
+        ctx.font = 'bold 14px Arial, sans-serif';
+        ctx.fillText(shortLabel, rx + rw / 2, ry + rh / 2);
+      } else if (rw >= 22 && rh >= 18) {
+        ctx.font = 'bold 12px Arial, sans-serif';
+        ctx.fillText(numOnly, rx + rw / 2, ry + rh / 2);
+      }
+    });
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    var legendStartY = offsetY + drawH + 45;
+    ctx.font = 'bold 20px Arial, sans-serif';
+    ctx.fillStyle = '#0f172a';
+    ctx.fillText(TXT.legendTitle, 50, legendStartY);
+
+    var listKeys = Object.keys(sheetCounts).sort(function (a, b) { return Number(a) - Number(b); });
+    listKeys.forEach(function (k, idx) {
+      var item = sheetCounts[k];
+      var col = idx % 2;
+      var row = Math.floor(idx / 2);
+      var lx = 50 + col * 580;
+      var ly = legendStartY + 36 + row * 36;
+      if (ly > H - 30) return;
+
+      ctx.fillStyle = getPastelColor(item.partNum);
+      ctx.fillRect(lx, ly - 18, 30, 22);
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(lx, ly - 18, 30, 22);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '18px Arial, sans-serif';
+      ctx.fillText('№' + item.partNum + ' — ' + item.w + ' × ' + item.h + ' мм  (' + item.count + ' шт.)', lx + 40, ly);
+    });
+
+    return canvas;
+  }
+
+  function generateAndDownloadPack(triggerBtn) {
+    var sheets = getActiveSheetsList();
+    if (!sheets || !lastRunData) return;
+
+    var headEl = triggerBtn.querySelector('.pro-big-dl-head');
+    var origHead = headEl ? headEl.textContent : '';
+    triggerBtn.disabled = true;
+    if (headEl) headEl.textContent = TXT.generating;
+
+    setTimeout(function () {
+      try {
+        var activeMatBtn = document.querySelector('.pill-btn.active');
+        var matName = activeMatBtn ? activeMatBtn.textContent : '';
+        var specCanvas = renderSpecCanvas(sheets, lastRunData.params, matName);
+        var sheetCanvases = sheets.map(function (sh, idx) {
+          return renderSheetCanvas(sh, idx, sheets.length);
+        });
+
+        var totalPngH = specCanvas.height + sheetCanvases.reduce(function (sum, c) { return sum + c.height + 20; }, 0);
+        var longCanvas = document.createElement('canvas');
+        longCanvas.width = 1240;
+        longCanvas.height = totalPngH;
+        var lCtx = longCanvas.getContext('2d');
+        lCtx.fillStyle = '#ffffff';
+        lCtx.fillRect(0, 0, longCanvas.width, longCanvas.height);
+
+        var curY = 0;
+        lCtx.drawImage(specCanvas, 0, curY);
+        curY += specCanvas.height + 20;
+        sheetCanvases.forEach(function (sc) {
+          lCtx.drawImage(sc, 0, curY);
+          curY += sc.height + 20;
+        });
+
+        var pngLink = document.createElement('a');
+        pngLink.download = 'karta_lista.png';
+        pngLink.href = longCanvas.toDataURL('image/png');
+        document.body.appendChild(pngLink);
+        pngLink.click();
+        pngLink.remove();
+
+        if (window.jspdf && window.jspdf.jsPDF) {
+          var pdf = new window.jspdf.jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+          var specImg = specCanvas.toDataURL('image/jpeg', 0.92);
+          var specPdfH = (specCanvas.height * 210) / specCanvas.width;
+pdf.addImage(specImg, 'JPEG', 0, 0, 210, Math.min(297, specPdfH));
+sheetCanvases.forEach(function (sc) {
+pdf.addPage();
+var shImg = sc.toDataURL('image/jpeg', 0.92);
+pdf.addImage(shImg, 'JPEG', 0, 0, 210, 297);
+});
+pdf.save('karta_lista_A4.pdf');
+}
+} finally {
+triggerBtn.disabled = false;
+if (headEl) headEl.textContent = origHead;
+}
+}, 80);
+}
+})();
+  </script>
+</body>
+</html>
